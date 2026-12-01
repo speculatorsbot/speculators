@@ -99,4 +99,45 @@ orientations, and a singleton shape (bit-identical on CPU).
 for all three `adjust_lr_fn` values under `/opt/vllm/bin/python`; optimizer
 build/step smoke tests pass.
 
+**Bench result.** Kept. `step_ms_median` 16.575 ms (-0.515 vs round 2).
+`fwd` 3.314 ms, `bwd` 4.725 ms, `opt` 4.752 ms, `clip` 0.723 ms,
+`fetch` 0.220 ms. Peak memory 2500 MB. Loss equivalence exact; pytest passed.
+
+## Round 4 — resolve timing marks with CUDA events instead of per-mark syncs
+
+**Hypothesis.** After rounds 1-3 the stage sum is ~13.9 ms but `step_ms` is
+16.575 ms, so ~2.6 ms is still profiler overhead. Every `mark` calls
+`torch.accelerator.synchronize()`, and `add_microbatch` calls `.item()` on the
+GPU `document_ids`; both force a host round-trip and drain the stream at ten
+points inside each logged step, preventing forward/backward/optimizer work from
+overlapping with host-side metric and launch work. On CUDA, record a stream
+event at each mark and resolve all deltas with a single synchronize in
+`profile`. Events still measure the same GPU timeline, including idle gaps
+while the host is blocked, so stage attribution is unchanged. Count tokens from
+the CPU batch before the H2D copy instead of syncing on the GPU tensor. No
+training math, RNG state, or optimizer state changes, so loss is bit-identical.
+Expected to cut `step_ms` while leaving the real forward/backward/optimizer
+costs visible.
+
+**Changes.** `src/speculators/train/trainer.py`: `_StepTimer` records CUDA
+events per mark, defers microbatch phase accumulation to `profile`, and falls
+back to the old synchronized path off CUDA; the token count uses the CPU
+`document_ids`. `tests/unit/train/test_step_timer.py` adds a fake-CUDA test
+that marks cost no synchronize and `profile` resolves all phases with one.
+
+**Local checks.** `py_compile` on both touched files; CPU fallback and the
+event-resolution path exercised under `/opt/vllm/bin/python`.
+
 **Bench result.** Pending.
+
+## Summary
+
+Best verified tree (round 3, `cedbfbe`) measures 16.575 ms/step versus the
+37.851 ms baseline: 21.275 ms saved (~56%). The three retained levers were
+(1) capping synthetic anchor blocks to the sequence length, (2) sampling peak
+memory once per step instead of at every mark, and (3) batching the Muon
+Newton-Schulz updates across same-shape matrices. Round 4 removes the remaining
+per-mark host synchronization from the profiler, which was the largest
+unattributed bucket in the step. Every retained round preserved exact loss
+equivalence and kept peak memory well under the +10% guardrail (2500 MB vs the
+6400 MB baseline).

@@ -71,13 +71,19 @@ def _accumulate_metrics(
 
 class _StepTimer:
     # Profile a complete optimizer update, including every accumulation microbatch.
-    # Synchronization makes phase timings explicit but adds profiling overhead.
+    # On CUDA, marks record stream events instead of synchronizing at every phase
+    # boundary; one synchronize in ``profile`` then resolves every delta. Events
+    # measure the same GPU timeline (including idle gaps while the CPU is blocked)
+    # without the host round-trip that serializes each phase.
     def __init__(self, enabled: bool = False):
         self.enabled = enabled
         self._marks: dict[str, float] = {}
         self._memory: dict[str, float] = {}
         self._microbatch_ms: dict[str, float] = {}
         self._num_tokens = 0
+        self._cuda = None
+        self._events: dict[str, torch.cuda.Event] = {}
+        self._event_microbatches: list[dict[str, torch.cuda.Event]] = []
 
     def reset(self, enabled: bool) -> None:
         self.enabled = enabled
@@ -85,6 +91,9 @@ class _StepTimer:
         self._memory.clear()
         self._microbatch_ms.clear()
         self._num_tokens = 0
+        self._events.clear()
+        self._event_microbatches.clear()
+        self._cuda = self._cuda_backend() if enabled else None
         if enabled:
             self._reset_peak_memory()
 
@@ -92,6 +101,13 @@ class _StepTimer:
     def _accel_backend():
         acc = torch.accelerator.current_accelerator()
         return acc, (getattr(torch, acc.type, None) if acc is not None else None)
+
+    @staticmethod
+    def _cuda_backend():
+        acc = torch.accelerator.current_accelerator()
+        if acc is None or acc.type != "cuda" or not torch.cuda.is_available():
+            return None
+        return torch.cuda
 
     def _reset_peak_memory(self) -> None:
         """Start a fresh peak-memory window for this optimizer update."""
@@ -153,9 +169,15 @@ class _StepTimer:
             self._memory[name] = peak_mb
 
     def mark(self, name: str) -> None:
-        if self.enabled:
+        if not self.enabled:
+            return
+        if self._cuda is None:
             torch.accelerator.synchronize()
             self._marks[name] = time.perf_counter()
+            return
+        event = self._cuda.Event(enable_timing=True)
+        event.record()
+        self._events[name] = event
 
     def mark_value(self, name: str, value: float) -> None:
         if self.enabled:
@@ -167,34 +189,60 @@ class _StepTimer:
         torch.accelerator.synchronize()
         return time.perf_counter()
 
+    @staticmethod
+    def _microbatch_phases(times: dict[str, float]) -> dict[str, float]:
+        fetch_start = times.get("fetch_start", times["start"])
+        backward = times["backward"] if "backward" in times else times["pre_clip"]
+        return {
+            "queue_ms": (times["queue"] - fetch_start) * 1000,
+            "h2d_ms": (times["fetch"] - times["pre_h2d"]) * 1000,
+            "fetch_ms": (times["fetch"] - fetch_start) * 1000,
+            "fwd_ms": (times["fwd"] - times["fetch"]) * 1000,
+            "bwd_ms": (backward - times["fwd"]) * 1000,
+        }
+
+    def _add_phases(self, times: dict[str, float]) -> None:
+        for key, ms in self._microbatch_phases(times).items():
+            self._microbatch_ms[key] = self._microbatch_ms.get(key, 0.0) + ms
+
+    def _event_times(self, events: dict[str, torch.cuda.Event]) -> dict[str, float]:
+        start = events["start"]
+        return {
+            name: 0.0 if name == "start" else start.elapsed_time(event) / 1000
+            for name, event in events.items()
+        }
+
+    def _resolve_events(self) -> None:
+        if not self._events and not self._event_microbatches:
+            return
+        torch.accelerator.synchronize()
+        for events in self._event_microbatches:
+            self._add_phases(self._event_times(events))
+        self._event_microbatches.clear()
+        if self._events:
+            self._marks = self._event_times(self._events)
+            self._events.clear()
+
     def add_microbatch(self, document_ids: torch.Tensor | None = None) -> None:
         """Sum the phases of the most recently completed microbatch."""
         if not self.enabled:
             return
-        m = self._marks
         if document_ids is not None:
             self._num_tokens += int((document_ids != -1).sum().item())
-        phases = {
-            "queue_ms": m["queue"] - m["fetch_start"],
-            "h2d_ms": m["fetch"] - m["pre_h2d"],
-            "fetch_ms": m["fetch"] - m["fetch_start"],
-            "fwd_ms": m["fwd"] - m["fetch"],
-            "bwd_ms": (m["backward"] if "backward" in m else m["pre_clip"]) - m["fwd"],
-        }
-        for key, seconds in phases.items():
-            self._microbatch_ms[key] = (
-                self._microbatch_ms.get(key, 0.0) + seconds * 1000
-            )
+        if self._cuda is not None:
+            self._event_microbatches.append(dict(self._events))
+            return
+        self._add_phases(self._marks)
 
     def profile(self, num_tokens: int | None = None) -> dict | None:
         """Return per-rank timings and sampled allocated memory."""
         if not self.enabled:
             return None
+        self._resolve_events()
         m = self._marks
         # Retain support for a single set of marks for standalone timer callers.
         if not self._microbatch_ms:
-            self.mark_value("fetch_start", m["start"])
-            self.add_microbatch()
+            self._add_phases(m)
         if num_tokens is None:
             num_tokens = self._num_tokens
         step_ms = (m["opt"] - m["start"]) * 1000
@@ -805,7 +853,7 @@ class Trainer:
             timer.mark("backward")
             # pre_clip remains separate so token counting and metric aggregation
             # are excluded from the clipping measurement.
-            timer.add_microbatch(gpu_batch["document_ids"])
+            timer.add_microbatch(batch["document_ids"])
             metrics["error_records_sum"] = torch.full(
                 (), batch["error_records"], dtype=torch.float32, device=loss.device
             )
