@@ -37,4 +37,27 @@ Test added: `tests/unit/models/test_dflash_targets.py::test_anchor_budget_is_cap
 checks the cap and that the sampled anchor prefix matches the uncapped
 `select_anchors` reference.
 
+Bench result: kept. Step 340.15 -> 194.47 ms (noise floor 10.47 ms).
+fwd 71.00 -> 15.35, bwd 119.09 -> 26.78, opt unchanged at 144.49, clip
+3.15 -> 3.26. Peak memory 22000 -> 11100 MB. Loss equivalence passed.
+
+## Round 2 - block-triangular Muon Newton-Schulz Gram products
+
+After round 1, `opt` is 74% of the step (144.49 ms). Muon's Newton-Schulz
+iteration runs two symmetric GEMMs per step, `A = X @ X.T` and
+`B = b*A + c*A@A`, but `torch.mm` has no symmetric-output path. Add
+`speculators.train.muon.Muon`, which computes only the upper block-triangle of
+those two products (four row blocks) and mirrors the lower half in one Triton
+launch. The third GEMM (`X = a*X + B@X`) and every parameter/momentum update are
+unchanged, so the optimizer update stays equivalent to `torch.optim.Muon`.
+Falls back to the reference iteration for matrices below the measured 4096-row
+crossover, unaligned shapes, DTensors, and CUDA without Triton.
+
+Expected impact: reduce the two symmetric Gram GEMMs' FLOPs; opt should drop
+roughly 15-20% for the 4096/12288-row draft matrices.
+
+Tests: `tests/unit/train/test_muon.py` covers split-vs-reference equivalence,
+the fallback paths, no-Triton import, path selection at the crossover, and
+step/state equality with `torch.optim.Muon`.
+
 Bench result: pending.
