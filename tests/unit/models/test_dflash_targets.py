@@ -65,3 +65,27 @@ def test_targets_match_full_sequence_roll(sample_from_anchor, max_anchors):
         expected = full_logits[:, anchored_block_indices]
 
     torch.testing.assert_close(targets, expected, atol=1e-5, rtol=0)
+
+
+def test_anchor_budget_clamped_to_sequence_length():
+    # A large --max-anchors must not materialize more padded anchor blocks than
+    # the sequence can hold; that padding is fully masked and pure overhead.
+    model = _tiny_model(sample_from_anchor=True)
+    seq_len = 32
+    hidden_states = torch.randn(1, seq_len, 2 * 16)
+    verifier_last_hidden_states = torch.randn(1, seq_len, 16)
+    input_ids = torch.randint(0, 64, (1, seq_len))
+    loss_mask = torch.ones(1, seq_len)
+    document_ids = torch.zeros(1, seq_len, dtype=torch.long)
+
+    with torch.no_grad():
+        _, layout = model.prepare_backbone_inputs(
+            hidden_states,
+            input_ids,
+            loss_mask,
+            document_ids,
+            max_anchors=1024,
+        )
+
+    assert layout.anchor_positions.numel() == seq_len
+    assert layout.loss_mask.shape[1] == seq_len * model.block_size

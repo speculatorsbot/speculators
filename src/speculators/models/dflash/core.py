@@ -458,11 +458,18 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 total_seq_len, dtype=torch.long, device=device
             ).unsqueeze(0)
 
+        # One anchor per source token is the most the sequence can support.
+        # ``select_anchors`` pads its output up to ``max_anchors``; capping that
+        # budget at the sequence length keeps the padded blocks bounded (and the
+        # shape static for a fixed ``total_seq_len``) instead of computing
+        # thousands of masked-out blocks when ``max_anchors`` is large.
+        anchor_budget = min(max_anchors, total_seq_len)
+
         full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid = (
-            self._build_attention_mask(loss_mask, max_anchors, document_ids, device)
+            self._build_attention_mask(loss_mask, anchor_budget, document_ids, device)
         )
 
-        mask_tokens_size = max_anchors * self.block_size
+        mask_tokens_size = anchor_budget * self.block_size
 
         mask_token_ids = torch.full(
             (1, mask_tokens_size),
