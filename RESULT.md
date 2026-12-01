@@ -60,4 +60,33 @@ Tests: `tests/unit/train/test_muon.py` covers split-vs-reference equivalence,
 the fallback paths, no-Triton import, path selection at the crossover, and
 step/state equality with `torch.optim.Muon`.
 
+Bench result: kept. Step 194.47 -> 156.03 ms against the 340.15 ms
+baseline. opt 144.49 -> 110.64, bwd 26.78 -> 23.54, fwd 15.35 -> 13.13,
+clip 3.26 -> 3.13. Peak memory unchanged at 11100 MB. Loss equivalence passed
+and the Muon tests passed on the GPU pod.
+
+## Round 3 - fuse Muon's momentum and weight-update passes
+
+After round 2, `opt` is still 71% of the step (110.64 ms). Around the
+Newton-Schulz matmuls, each matrix's elementwise work is five full-tensor
+passes over fp32 state: the momentum lerp, the Nesterov lerp, the bf16 cast of
+the iteration input, the decoupled weight decay, and the update add. At this
+draft's sizes that is mostly memory traffic.
+
+Run the elementwise halves as two Triton kernels: momentum lerp + Nesterov lerp
++ bf16 cast in one, and decay + update add in the other (2D-tiled so a
+transposed Newton-Schulz output still reads coalesced). The arithmetic follows
+torch's lerp/mul/add kernels so the parameters and momentum buffers are bitwise
+equal to `torch.optim.Muon`. The fused path only takes contiguous fp32 plain
+Tensors of at least 4M elements on CUDA, so DTensors, CPU, other dtypes, and
+launch-bound small matrices keep the eager passes.
+
+Expected impact: remove roughly four full-tensor passes per matrix; opt should
+drop by the measured memory-traffic share, with fwd/bwd unchanged.
+
+Tests: `test_fused_step_is_bit_identical_to_torch_muon_on_cuda` covers square,
+wide, tall, and ragged shapes with and without Nesterov;
+`test_the_size_bound_picks_the_path` pins the 4M-element gate; the no-Triton
+import test also checks the new kernels stay optional.
+
 Bench result: pending.
