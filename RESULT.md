@@ -77,3 +77,28 @@ expected per-shape groups.
 
 **Bench result:** pending.
 
+
+## Round 3 - sample allocator stats only at peak phases
+
+**Hypothesis.** Round 2 left a roughly constant ~3.6 ms unaccounted between
+`step_ms` and the sum of the reported stages, independent of workload size
+(baseline 3.87 ms, round 1 3.81 ms, round 2 3.62 ms). The timer calls
+`torch.accelerator.memory_allocated()` at every mark; that function builds,
+flattens, and sorts the allocator's full stats dict each time. Each mark's
+stats call lands in the interval after it, so this CPU cost is spread over the
+whole step and contributes to the unmeasured gaps. Only the maximum resident
+set matters for the guardrail, so sample allocator stats at the phases where
+peak allocation can occur: `fwd`, `backward`, and `opt` (3 calls instead of 10).
+
+The change also adds zero-cost `startup_ms` (`start` -> `fetch_start`) and
+`metrics_ms` (`backward` -> `pre_clip`) diagnostics to the profile, so the next
+round can see the remaining unaccounted intervals directly in `BENCH.json`
+instead of inferring them from `step_ms` minus the stage sum.
+
+**Files:** `src/speculators/train/trainer.py`, `tests/unit/train/test_step_timer.py` (new)
+
+**Local checks:** `py_compile` on modified files; ran the new timer checks
+without pytest (not installed in `/opt/vllm`): profile diagnostics are exact and
+memory is sampled only at `fwd`/`backward`/`opt`.
+
+**Bench result:** pending.
