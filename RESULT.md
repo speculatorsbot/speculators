@@ -71,4 +71,32 @@ synchronizes and timestamps; new `reset` peak window, `_peak_memory_mb` and
 exercised under `/opt/vllm/bin/python` (marks do not query memory, one peak
 read per step, disabled timer is a no-op).
 
+**Bench result.** Kept. `step_ms_median` 17.090 ms (-2.858 vs round 1).
+`fwd` 3.349 ms, `bwd` 4.609 ms, `opt` 6.626 ms, `clip` 0.704 ms,
+`fetch` 0.198 ms. Peak memory 2500 MB. Loss equivalence exact; pytest passed.
+
+## Round 3 — batch Muon Newton-Schulz across same-shape matrices
+
+**Hypothesis.** With the forward/backward and timer overhead reduced, `opt_ms`
+(6.626 ms) is now the largest stage. The workload uses the default Muon
+optimizer (the train command does not pass `--optimizer`), and
+`torch.optim.Muon` runs Newton-Schulz one matrix at a time: each matrix is a
+chain of small bf16 GEMMs, so the H100 is launch-bound and underutilized.
+Stack parameters that share a Newton-Schulz orientation, run the identical
+quintic polynomial with `bmm`/`baddbmm`, then scatter the updates back.
+Momentum, Nesterov combination, decoupled weight decay, and the per-shape LR
+adjustment are unchanged, so the update is mathematically equivalent. This
+should cut `opt_ms`; `fwd`/`bwd` are untouched.
+
+**Changes.** `src/speculators/train/optimizers.py` adds `BatchedMuon`
+(subclass of `torch.optim.Muon`, so checkpoint state and type checks are
+unchanged) and `_adjust_muon_lr`; `build_optimizers` uses it for the Muon
+group. Test added in `tests/unit/train/test_optimizers.py` comparing three
+optimizer steps against `torch.optim.Muon` for square, both rectangular
+orientations, and a singleton shape (bit-identical on CPU).
+
+**Local checks.** `py_compile` on both touched files; equivalence exercised
+for all three `adjust_lr_fn` values under `/opt/vllm/bin/python`; optimizer
+build/step smoke tests pass.
+
 **Bench result.** Pending.

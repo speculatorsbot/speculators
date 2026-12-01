@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from speculators.train.config import TrainConfig
-from speculators.train.optimizers import build_optimizers
+from speculators.train.optimizers import BatchedMuon, build_optimizers
 
 
 def _model() -> torch.nn.Module:
@@ -79,3 +79,44 @@ def test_step_runs(optimizer, implementation):
 def test_unsupported_optimizer_raises():
     with pytest.raises(ValueError, match="Unsupported optimizer"):
         build_optimizers(_model(), _config("sgd"))
+
+
+@pytest.mark.parametrize("adjust_lr_fn", [None, "original", "match_rms_adamw"])
+def test_batched_muon_matches_single_tensor_muon(adjust_lr_fn):
+    """Batching same-shape Newton-Schulz updates must match torch's Muon.
+
+    Covers square matrices, both rectangular orientations (which Newton-Schulz
+    transposes internally), and a shape that appears only once.
+    """
+    torch.manual_seed(0)
+    shapes = [(8, 8), (8, 8), (4, 8), (8, 4), (3, 5), (16, 4)]
+    reference = [torch.nn.Parameter(torch.randn(*shape)) for shape in shapes]
+    batched = [torch.nn.Parameter(p.detach().clone()) for p in reference]
+    kwargs = {
+        "lr": 0.02,
+        "momentum": 0.95,
+        "weight_decay": 0.1,
+        "ns_steps": 5,
+        "adjust_lr_fn": adjust_lr_fn,
+    }
+    reference_opt = torch.optim.Muon(reference, **kwargs)
+    batched_opt = BatchedMuon(batched, **kwargs)
+
+    for _ in range(3):
+        grads = [torch.randn_like(p) for p in reference]
+        for param, grad in zip(reference, grads, strict=True):
+            param.grad = grad.clone()
+        for param, grad in zip(batched, grads, strict=True):
+            param.grad = grad.clone()
+        reference_opt.step()
+        batched_opt.step()
+
+        for ref_param, batched_param in zip(reference, batched, strict=True):
+            torch.testing.assert_close(
+                batched_param, ref_param, rtol=1e-4, atol=1e-5
+            )
+
+
+def test_muon_uses_batched_implementation():
+    optimizers = build_optimizers(_model(), _config("muon"))
+    assert any(isinstance(opt, BatchedMuon) for opt in optimizers)

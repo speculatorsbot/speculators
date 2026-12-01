@@ -17,6 +17,7 @@ where the fused kernel is unsupported.
 """
 
 import logging
+import math
 
 import torch
 from torch import Tensor
@@ -70,6 +71,100 @@ def split_named_params_for_muon(
     return muon_params, adamw_params
 
 
+def _adjust_muon_lr(lr: float, adjust_lr_fn: str | None, param_shape) -> float:
+    """Learning-rate scaling for a Muon matrix update (matches torch.optim.Muon)."""
+    rows, cols = param_shape[:2]
+    if adjust_lr_fn is None or adjust_lr_fn == "original":
+        adjusted_ratio = math.sqrt(max(1, rows / cols))
+    elif adjust_lr_fn == "match_rms_adamw":
+        adjusted_ratio = 0.2 * math.sqrt(max(rows, cols))
+    else:
+        adjusted_ratio = 1.0
+    return lr * adjusted_ratio
+
+
+class BatchedMuon(torch.optim.Muon):
+    """Muon that orthogonalizes same-shape matrices with batched matmuls.
+
+    ``torch.optim.Muon`` runs Newton-Schulz one matrix at a time. Each matrix's
+    iteration is a chain of small GEMMs, so the GPU is underutilized and the
+    update is launch-bound. This subclass stacks parameters that share a shape,
+    performs the same Newton-Schulz polynomial with ``bmm``/``baddbmm``, then
+    scatters the updates back. Momentum, the Nesterov combination, weight
+    decay, and the per-shape learning-rate adjustment are identical to the
+    single-tensor implementation, so the optimizer update is mathematically
+    equivalent; only the float rounding order inside the batched GEMMs differs.
+    """
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            if isinstance(lr, Tensor):
+                lr = lr.item()
+            weight_decay = group["weight_decay"]
+            momentum = group["momentum"]
+            nesterov = group["nesterov"]
+            ns_coefficients = group["ns_coefficients"]
+            eps = group["eps"]
+            ns_steps = group["ns_steps"]
+            adjust_lr_fn = group["adjust_lr_fn"]
+
+            params: list[Tensor] = []
+            grads: list[Tensor] = []
+            bufs: list[Tensor] = []
+            self._init_group(group, params, grads, bufs)
+            if not params:
+                continue
+
+            torch._foreach_lerp_(bufs, grads, 1 - momentum)
+            updates = (
+                torch._foreach_lerp(grads, bufs, momentum) if nesterov else bufs
+            )
+
+            # Group by the orientation Newton-Schulz works in: rows <= cols.
+            grouped: dict[tuple[int, ...], list[int]] = {}
+            transposed: dict[int, bool] = {}
+            for idx, param in enumerate(params):
+                transpose = param.size(0) > param.size(1)
+                transposed[idx] = transpose
+                normalized = tuple(reversed(param.shape)) if transpose else tuple(
+                    param.shape
+                )
+                grouped.setdefault(normalized, []).append(idx)
+
+            a, b, c = ns_coefficients
+            for indices in grouped.values():
+                stacked = torch.stack(
+                    [
+                        updates[i].to(torch.bfloat16).T
+                        if transposed[i]
+                        else updates[i].to(torch.bfloat16)
+                        for i in indices
+                    ]
+                )
+                norms = stacked.flatten(1).norm(dim=1).clamp(min=eps)
+                stacked.div_(norms.view(-1, 1, 1))
+                for _ in range(ns_steps):
+                    gram = torch.bmm(stacked, stacked.transpose(1, 2))
+                    gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+                    stacked = torch.baddbmm(stacked, gram_update, stacked, beta=a)
+
+                for j, idx in enumerate(indices):
+                    update = stacked[j].T if transposed[idx] else stacked[j]
+                    param = params[idx]
+                    adjusted_lr = _adjust_muon_lr(lr, adjust_lr_fn, param.shape)
+                    param.mul_(1 - lr * weight_decay)
+                    param.add_(update, alpha=-adjusted_lr)
+
+        return loss
+
+
 def build_optimizers(model: Module, config) -> list[torch.optim.Optimizer]:
     """Build the optimizer(s) for a training run based on ``config.optimizer``.
 
@@ -101,7 +196,7 @@ def build_optimizers(model: Module, config) -> list[torch.optim.Optimizer]:
         optimizers: list[torch.optim.Optimizer] = []
         if muon_params:
             optimizers.append(
-                torch.optim.Muon(
+                BatchedMuon(
                     muon_params,
                     lr=config.muon_lr,
                     momentum=config.muon_momentum,
