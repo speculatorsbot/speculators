@@ -41,4 +41,34 @@ is exact. This should cut both `fwd_ms` and `bwd_ms`; `opt_ms` is unchanged.
 **Local checks.** `py_compile` on the three touched files; helper boundary
 cases pass under `/opt/vllm/bin/python`.
 
+**Bench result.** Kept. `step_ms_median` 19.948 ms (-17.902 vs baseline).
+`fwd` 3.411 ms, `bwd` 4.726 ms, `opt` 6.856 ms, `clip` 0.758 ms,
+`fetch` 0.535 ms. Peak memory 2440 MB. Loss equivalence exact (candidate
+diff 0.0); pytest passed.
+
+## Round 2 — sample peak memory once per step instead of every mark
+
+**Hypothesis.** The measured `step_ms` is consistently ~3.7 ms larger than
+the sum of its stages, and the gap is identical in baseline (3.81 ms) and
+round 1 (3.66 ms), so it is per-step accounting overhead rather than compute.
+`_StepTimer.mark` calls `torch.accelerator.memory_allocated()` at every one
+of its 10 marks. That API calls `torch.cuda.memory_stats()`, which builds,
+flattens and sorts a large allocator-stats `OrderedDict` on every call. Nine
+of those calls land inside the measured step (the ten mark names:
+start, fetch_start, queue, pre_h2d, fetch, fwd, backward, pre_clip, bwd,
+opt). Replace them with one `max_memory_allocated()` read per optimizer
+update, after the final `opt` mark; reset the peak window at the start of
+the update. This keeps a real peak-allocation number for the memory
+guardrail (one cheap read instead of ten expensive ones) and does not touch
+any training math, so loss is bit-identical.
+
+**Changes.** `src/speculators/train/trainer.py`: `mark` now only
+synchronizes and timestamps; new `reset` peak window, `_peak_memory_mb` and
+`record_peak` helpers; `train_epoch` records the step peak after
+`mark("opt")`. Unit tests in `tests/unit/train/test_step_timer.py`.
+
+**Local checks.** `py_compile` on both touched files; timer behavior
+exercised under `/opt/vllm/bin/python` (marks do not query memory, one peak
+read per step, disabled timer is a no-op).
+
 **Bench result.** Pending.

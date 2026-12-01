@@ -85,40 +85,77 @@ class _StepTimer:
         self._memory.clear()
         self._microbatch_ms.clear()
         self._num_tokens = 0
+        if enabled:
+            self._reset_peak_memory()
+
+    @staticmethod
+    def _accel_backend():
+        acc = torch.accelerator.current_accelerator()
+        return acc, (getattr(torch, acc.type, None) if acc is not None else None)
+
+    def _reset_peak_memory(self) -> None:
+        """Start a fresh peak-memory window for this optimizer update."""
+        if not torch.accelerator.is_available():
+            return
+        # reset_peak_memory_stats() is a cheap C call. Reading the peak once
+        # per step avoids the much more expensive memory_stats() query that
+        # memory_allocated() performs at every mark.
+        try:
+            torch.accelerator.reset_peak_memory_stats()
+            return
+        except RuntimeError:
+            pass
+        acc, backend = self._accel_backend()
+        if acc is None:
+            root_logger.debug("accelerator is None, skipping memory tracking")
+            return
+        if backend is None or not hasattr(backend, "reset_peak_memory_stats"):
+            root_logger.debug(
+                "no backend-native reset_peak_memory_stats for %s, skipping",
+                acc.type,
+            )
+            return
+        root_logger.debug(
+            "using backend-native reset_peak_memory_stats for %s", acc.type
+        )
+        backend.reset_peak_memory_stats()
+
+    def _peak_memory_mb(self) -> float | None:
+        """Peak allocated memory since the last :meth:`reset`."""
+        if not torch.accelerator.is_available():
+            return None
+        # The accelerator/backend peak APIs may raise on backends whose
+        # allocator is not a c10::CachingDeviceAllocator (e.g. Ascend NPU).
+        # Fall back to the backend-native API via torch.<device_type>.
+        try:
+            mem_bytes = torch.accelerator.max_memory_allocated()
+            return mem_bytes / (1024**2)
+        except RuntimeError:
+            pass
+        acc, backend = self._accel_backend()
+        if acc is None:
+            root_logger.debug("accelerator is None, skipping memory tracking")
+            return None
+        if backend is None or not hasattr(backend, "max_memory_allocated"):
+            root_logger.debug(
+                "no backend-native max_memory_allocated for %s, skipping", acc.type
+            )
+            return None
+        root_logger.debug("using backend-native max_memory_allocated for %s", acc.type)
+        return backend.max_memory_allocated() / (1024**2)
+
+    def record_peak(self, name: str) -> None:
+        """Sample the step's peak allocated memory once, at the step boundary."""
+        if not self.enabled:
+            return
+        peak_mb = self._peak_memory_mb()
+        if peak_mb is not None:
+            self._memory[name] = peak_mb
 
     def mark(self, name: str) -> None:
         if self.enabled:
             torch.accelerator.synchronize()
             self._marks[name] = time.perf_counter()
-            if torch.accelerator.is_available():
-                acc = torch.accelerator.current_accelerator()
-                # torch.accelerator.memory_allocated() may raise on backends
-                # whose allocator is not a c10::CachingDeviceAllocator (e.g.
-                # Ascend NPU, where torch_npu registers its own
-                # NPUCachingAllocator). Fall back to the backend-native API
-                # via torch.<device_type>.  This assumes the backend
-                # package (e.g. torch_npu) has already been imported by the
-                # environment so that torch.<device_type> is populated.
-                try:
-                    mem_bytes = torch.accelerator.memory_allocated()
-                except RuntimeError:
-                    if acc is None:
-                        root_logger.debug(
-                            "accelerator is None, skipping memory tracking"
-                        )
-                        return
-                    backend = getattr(torch, acc.type, None)
-                    if backend is None or not hasattr(backend, "memory_allocated"):
-                        root_logger.debug(
-                            "no backend-native memory_allocated for %s, skipping",
-                            acc.type,
-                        )
-                        return
-                    root_logger.debug(
-                        "using backend-native memory_allocated for %s", acc.type
-                    )
-                    mem_bytes = backend.memory_allocated()
-                self._memory[name] = mem_bytes / (1024**2)
 
     def mark_value(self, name: str, value: float) -> None:
         if self.enabled:
@@ -793,6 +830,7 @@ class Trainer:
             }
             self._schedulers_step()
             timer.mark("opt")
+            timer.record_peak("opt")
 
             profile = None
             if timer.enabled:
