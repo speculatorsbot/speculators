@@ -89,4 +89,23 @@ wide, tall, and ragged shapes with and without Nesterov;
 `test_the_size_bound_picks_the_path` pins the 4M-element gate; the no-Triton
 import test also checks the new kernels stay optional.
 
-Bench result: pending.
+Bench result: kept. Step 156.03 -> 126.35 ms against the 340.15 ms baseline.
+opt 110.64 -> 86.77, bwd 23.54 -> 20.53, fwd 13.13 -> 11.77, clip 3.13 -> 3.10.
+Peak memory unchanged at 11100 MB. Loss equivalence passed (candidate diff
+0.218 inside the 1.0 band, 40 steps) and the Muon tests passed on the GPU pod.
+
+## Round 4 - finalize the verified winner
+
+After round 3 the optimizer's Newton-Schulz matmuls are compute-bound: the
+remaining `opt` time is ~55% of H100 bf16 peak for the mixed 4096-row and
+4096x12288 matrices, and the elementwise passes are already fused. Further
+reductions would need to change the iteration's arithmetic (e.g. rebuilding the
+next Gram from the previous one) rather than reorder it bitwise, which would
+break the exact-equivalence contract and the strict step-equality tests.
+
+No new edit was made this round. HEAD is the round-3 commit with
+`step_ms_median=126.35`, kept by the bench.
+
+Final: 340.15 -> 126.35 ms step (2.69x, 213.8 ms saved, noise floor 10.47 ms).
+Stage totals vs baseline: opt 141.81 -> 86.77, bwd 119.09 -> 20.53, fwd
+71.00 -> 11.77, clip 3.15 -> 3.10. Peak memory 22000 -> 11100 MB.
