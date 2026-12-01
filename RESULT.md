@@ -46,4 +46,34 @@ peak memory should fall (smaller logits/loss tiles).
 that `max_anchors=32` and `max_anchors=1024` now produce identical anchor
 layouts (`32` blocks, `128` slots, `112` valid) and that shapes stay static.
 
+**Bench result:** kept. `step_ms_median` 19.795 ms (from 37.876), `fwd_ms`
+11.251 -> 3.365, `bwd_ms` 14.668 -> 4.480, `opt_ms` 6.760 -> 6.807, peak
+memory 6400 -> 2430 MB. Loss equivalence passed (candidate diff 0.113 against
+band 1.0). `best_sha` = `612bd21`.
+
+## Round 2 - batch Muon's Newton-Schulz GEMMs across same-shaped matrices
+
+**Hypothesis.** With forward/backward padded work removed, `opt_ms` (6.807 ms)
+is the largest stage. The default optimizer is `muon`, whose step orthogonalizes
+one 2D parameter at a time: the 3-layer Qwen3-0.6B draft has groups of repeated
+shapes (Q/K/V/O, gate/up/down), so each Newton-Schulz iteration issues dozens of
+small GEMMs and the step is launch-bound. Stack parameters that share a shape,
+dtype, and device and run each Newton-Schulz iteration as a batched GEMM, while
+keeping per-matrix norm, momentum buffer, LR adjustment, and weight decay.
+Groups of one, DTensors, and mixed dtypes keep the exact reference path.
+
+This is the same update the reference computes per matrix; only the batching of
+the independent GEMMs changes.
+
+**Files:** `src/speculators/train/muon.py` (new), `src/speculators/train/optimizers.py`,
+`tests/unit/train/test_muon_batched.py` (new)
+
+**Local checks:** `py_compile` on modified files. On CPU, batched
+Newton-Schulz is bitwise identical to per-matrix reference at `[4, 48, 32]`,
+and the full batched `Muon` step is bitwise identical to `torch.optim.Muon`
+over 3 steps for same-shape groups, mixed shapes, nesterov on/off, and both LR
+adjustment modes. `build_optimizers` returns the batched class with the
+expected per-shape groups.
+
 **Bench result:** pending.
+
