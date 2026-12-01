@@ -116,20 +116,21 @@ def _batched_update(
     adjust_lr_fn: str | None,
 ) -> None:
     """Batched reference update for parameters that share a shape and dtype."""
-    grads_b = torch.stack(grads)
-    bufs_b = torch.stack(bufs)
-    bufs_b.lerp_(grads_b, 1 - momentum)
-    update = torch.lerp(grads_b, bufs_b, momentum) if nesterov else bufs_b
-    update = zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
-
-    for buf, row in zip(bufs, bufs_b, strict=True):
-        buf.copy_(row)
+    # Update momentum in the state buffers themselves and drive the per-parameter
+    # weight decay / update with foreach kernels. The stacked tensor is the only
+    # full-shape copy needed (Newton-Schulz wants a batched matrix); the previous
+    # form also stacked the buffers, lerped out-of-place, and copied the rows back,
+    # which becomes dozens of small launches for a multi-layer draft.
+    torch._foreach_lerp_(bufs, grads, 1 - momentum)
+    updates = torch._foreach_lerp(grads, bufs, momentum) if nesterov else bufs
+    update = zeropower_via_newtonschulz(
+        torch.stack(updates), ns_coefficients, ns_steps, eps
+    )
 
     adjusted_lr = _adjust_lr(lr, adjust_lr_fn, params[0].shape)
     decay = 1 - lr * weight_decay
-    for param, row in zip(params, update, strict=True):
-        param.mul_(decay)
-        param.add_(row, alpha=-adjusted_lr)
+    torch._foreach_mul_(params, decay)
+    torch._foreach_add_(params, list(update.unbind(0)), alpha=-adjusted_lr)
 
 
 def _muon_update(

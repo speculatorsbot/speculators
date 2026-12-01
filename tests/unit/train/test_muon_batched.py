@@ -94,6 +94,31 @@ def test_mixed_shapes_match_torch_muon():
         torch.testing.assert_close(p, r, atol=0, rtol=0)
 
 
+def test_batched_momentum_matches_reference_over_many_steps():
+    """In-place foreach momentum must stay identical to the reference buffers."""
+    torch.manual_seed(0)
+    weights = [torch.randn(24, 40) for _ in range(5)]
+
+    ours, ref, opt, ref_opt = _step_pair(
+        weights,
+        steps=5,
+        lr=2e-2,
+        weight_decay=0.1,
+        momentum=0.9,
+        nesterov=True,
+        adjust_lr_fn="match_rms_adamw",
+    )
+
+    for p, r in zip(ours, ref, strict=True):
+        torch.testing.assert_close(p, r, atol=ATOL, rtol=RTOL)
+        torch.testing.assert_close(
+            opt.state[p]["momentum_buffer"],
+            ref_opt.state[r]["momentum_buffer"],
+            atol=0,
+            rtol=0,
+        )
+
+
 def test_nesterov_and_momentum_are_preserved():
     torch.manual_seed(0)
     weights = [torch.randn(24, 24) for _ in range(2)]
