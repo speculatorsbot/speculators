@@ -72,6 +72,13 @@ def _accumulate_metrics(
 class _StepTimer:
     # Profile a complete optimizer update, including every accumulation microbatch.
     # Synchronization makes phase timings explicit but adds profiling overhead.
+    #
+    # ``memory_stats`` flattens and sorts the allocator's full stats dict on every
+    # call, so sampling it at every mark is a measurable per-step CPU cost. Sample
+    # only where peak allocation can actually occur (forward activations, the
+    # backward peak, and the post-step resident set).
+    _MEMORY_MARKS = frozenset({"fwd", "backward", "opt"})
+
     def __init__(self, enabled: bool = False):
         self.enabled = enabled
         self._marks: dict[str, float] = {}
@@ -90,7 +97,7 @@ class _StepTimer:
         if self.enabled:
             torch.accelerator.synchronize()
             self._marks[name] = time.perf_counter()
-            if torch.accelerator.is_available():
+            if name in self._MEMORY_MARKS and torch.accelerator.is_available():
                 acc = torch.accelerator.current_accelerator()
                 # torch.accelerator.memory_allocated() may raise on backends
                 # whose allocator is not a c10::CachingDeviceAllocator (e.g.
@@ -163,6 +170,7 @@ class _StepTimer:
         step_ms = (m["opt"] - m["start"]) * 1000
         result: dict = {
             **self._microbatch_ms,
+            "startup_ms": (m["fetch_start"] - m["start"]) * 1000,
             "clip_ms": (m["bwd"] - m["pre_clip"]) * 1000,
             "opt_ms": (m["opt"] - m["bwd"]) * 1000,
             "step_ms": step_ms,
@@ -171,6 +179,8 @@ class _StepTimer:
             if step_ms > 0
             else 0.0,
         }
+        if "backward" in m and "pre_clip" in m:
+            result["metrics_ms"] = (m["pre_clip"] - m["backward"]) * 1000
         if self._memory:
             result["memory_mb"] = dict(self._memory)
         return result
