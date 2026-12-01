@@ -4,6 +4,7 @@ import torch
 
 from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
+    resolve_num_anchors,
     select_anchors,
 )
 
@@ -57,3 +58,20 @@ class TestSelectAnchors:
         anchors, anchor_valid = select_anchors(loss_mask, num_anchors=8, block_size=4)
         selected = anchors[anchor_valid]
         assert torch.equal(selected, torch.sort(selected).values)
+
+
+class TestResolveNumAnchors:
+    def test_caps_at_positions_that_fit_a_full_block(self):
+        # A 512-token sequence cannot start an anchor in its last block_size
+        # slots, so the 3072-anchor default would allocate thousands of masked
+        # query blocks per step.
+        assert resolve_num_anchors(3072, total_seq_len=512, block_size=8) == 504
+
+    def test_keeps_user_cap_when_it_is_smaller(self):
+        assert resolve_num_anchors(4, total_seq_len=512, block_size=8) == 4
+
+    def test_long_sequence_keeps_max_anchors(self):
+        assert resolve_num_anchors(3072, total_seq_len=4096, block_size=8) == 3072
+
+    def test_tiny_sequence_still_has_one_block(self):
+        assert resolve_num_anchors(3072, total_seq_len=4, block_size=8) == 1

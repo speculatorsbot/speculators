@@ -22,6 +22,24 @@ def get_base_indices_for_anchored_blocks(
     return idx.reshape(-1)
 
 
+def resolve_num_anchors(
+    max_anchors: int,
+    total_seq_len: int,
+    block_size: int,
+) -> int:
+    """Cap synthetic query blocks by the positions that can start a full block.
+
+    :func:`select_anchors` clears the last ``block_size`` positions, so at most
+    ``total_seq_len - block_size`` anchors can ever be valid. Allocating the
+    remainder up to ``max_anchors`` only adds all-invalid query blocks to every
+    forward and backward pass; those rows are masked out of the loss and cannot
+    affect a valid row's attention, so dropping them is exact. Keep at least one
+    row so empty or tiny sequences still get a well-formed (all-invalid) layout.
+    """
+    bound = max(1, total_seq_len - block_size)
+    return min(max_anchors, bound)
+
+
 def select_anchors(
     loss_mask: torch.Tensor,  # shape: [1, total_seq_len]
     num_anchors: int,

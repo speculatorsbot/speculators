@@ -20,6 +20,7 @@ from speculators.models.dflash.metrics import (
 from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
     rename_checkpoint_key,
+    resolve_num_anchors,
     select_anchors,
 )
 from speculators.models.utils import (
@@ -452,6 +453,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         """Prepare embeddings, positions, and masks for the backbone."""
         device = hidden_states.device
         total_seq_len = hidden_states.shape[1]
+
+        max_anchors = resolve_num_anchors(max_anchors, total_seq_len, self.block_size)
 
         if position_ids is None:
             position_ids = torch.arange(
