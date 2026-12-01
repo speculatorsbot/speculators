@@ -102,3 +102,34 @@ without pytest (not installed in `/opt/vllm`): profile diagnostics are exact and
 memory is sampled only at `fwd`/`backward`/`opt`.
 
 **Bench result:** pending.
+
+## Round 4 - drive batched Muon from in-place foreach state updates
+
+**Hypothesis.** After round 3 the step is 17.165 ms with `opt_ms` still the
+largest stage (5.369 ms), ahead of `bwd_ms` 4.650 and `fwd_ms` 3.220. The
+batched Muon update still paid per-parameter launches: it stacked both the
+gradients and the momentum buffers, lerped the stacked copy, then copied every
+momentum row back and issued a separate `mul_` + `add_` for each parameter.
+For the draft's same-shaped groups (Q/K/V/O, gate/up/down) that is dozens of
+small kernels per step.
+
+Update the momentum state buffers in place with `torch._foreach_lerp_`, build
+the Nesterov update with `torch._foreach_lerp`, keep the single stacked tensor
+Newton-Schulz needs, and apply weight decay / the update with
+`torch._foreach_mul_` + `torch._foreach_add_` over the unbound rows. The math
+per matrix is unchanged; only the number of launches and the momentum
+copy-back disappear.
+
+**Files:** `src/speculators/train/muon.py`, `tests/unit/train/test_muon_batched.py`
+
+**Local checks:** `py_compile` on modified files. On CPU the new batched step is
+bitwise identical to `torch.optim.Muon` over 5 steps for a 5-matrix same-shape
+group (params and momentum buffers, max diff 0.0) and for mixed shapes. Added a
+5-step Nesterov momentum-buffer equivalence test; all Muon tests pass under a
+local no-pytest runner (`/opt/vllm` has no pytest).
+
+**Expected impact:** reduce `opt_ms` by removing per-parameter launch overhead;
+no expected change to `fwd`/`bwd`, memory, or loss trajectory.
+
+**Bench result:** pending (final round; `select_best` falls back to round 3 if
+this does not beat `best_sha`).
