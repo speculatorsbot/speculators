@@ -85,7 +85,7 @@ Bench result (kept): step 612.144 -> **598.304 ms** (-13.840 ms).
 Peak memory 39700 MB. Equivalence pass (candidate diff 0.321 vs band 1.0);
 touched Muon tests pass.
 
-## Round 3 - keep the measured 1024-row Newton-Schulz block height (pending bench)
+## Round 3 - keep the measured 1024-row Newton-Schulz block height (kept)
 
 Change: round 1 fixed the Gram products at four row blocks, which was the
 measured H100 optimum for a 4096-row update (1024 rows per block). The 32B
@@ -102,4 +102,38 @@ Expected impact: lower `opt_ms`, no change to fwd/bwd, loss, or peak memory.
 Extended `tests/unit/train/test_muon.py` with the block-count mapping and a
 5120-row case on the split-vs-reference equivalence test.
 
-Bench result: pending.
+Bench result (kept): step 598.304 -> **588.861 ms** (-9.443 ms).
+
+| stage | round 2 | round 3 | delta |
+|---|---:|---:|---:|
+| fwd | 122.109 | 121.401 | -0.708 |
+| bwd | 213.728 | 213.559 | -0.169 |
+| clip | 6.958 | 6.938 | -0.020 |
+| opt | 250.488 | 241.339 | **-9.149** |
+| fetch | 0.960 | 0.970 | +0.010 |
+| h2d | 0.545 | 0.542 | -0.003 |
+| queue | 0.265 | 0.259 | -0.006 |
+| **step** | **598.304** | **588.861** | **-9.443** |
+
+Peak memory 39700 MB. Equivalence pass (candidate diff 0.116 vs band 1.0);
+touched Muon tests pass. `best_sha` is c8102306.
+
+## Round 4 - final review, no further edit
+
+Re-read the remaining stage budget on the verified tree: `opt_ms` is still the
+largest bucket (241.339 ms), but the Newton-Schulz GEMMs now run at roughly
+57% of H100 bf16 peak, and the two symmetric Gram products are already at the
+measured `3/5`-of-dense block-triangle (the 8-block/512-row split was measured
+slower). The remaining `opt` cost is the irreducible full
+`gram_update @ ortho_grad` product plus the exact quadratic term, so there is no
+further flop reduction that preserves the update bit-for-bit. The other
+buckets are the expected transformer forward/backward (`fwd` 121.4,
+`bwd` 213.6) and a small `clip` (6.9); `fetch`/`h2d`/`queue` are ~1 ms total.
+Applying further unverifiable micro-tuning (buffer reuse, retuned elementwise
+tiles) risks a silent aliasing/trajectory change for at most a few ms, so this
+round finalizes the round-3 winner rather than gambling the verified tree.
+
+Final: baseline 654.983 ms -> **588.861 ms** (-66.121 ms, ~10.1%), peak memory
+39700 MB (below the 40200 MB baseline), equivalence diff 0.116 vs band 1.0.
+Local CPU checks (`py_compile`, split-vs-reference equivalence for tile-aligned
+shapes) pass on the committed tree.
