@@ -70,7 +70,9 @@ def fused(monkeypatch) -> list[tuple[int, ...]]:
 
 
 @requires_cuda
-@pytest.mark.parametrize("shape", [(4096, 8192), (8192, 4096), (4096, 4096)])
+@pytest.mark.parametrize(
+    "shape", [(4096, 8192), (5120, 8192), (8192, 4096), (4096, 4096)]
+)
 def test_split_matches_the_reference_on_cuda(shape, fallbacks):
     rows, cols = shape
     grad = _grad(rows, cols, device="cuda")
@@ -180,6 +182,15 @@ def test_row_counts_the_split_loses_on_stay_on_the_reference(rows):
 @pytest.mark.parametrize("rows", [4096, 5120, 8192])
 def test_row_counts_the_split_wins_on_take_it(rows):
     assert muon._use_symmetric(rows)
+
+
+@pytest.mark.parametrize(
+    ("rows", "blocks"), [(4096, 4), (5120, 5), (6144, 6), (8192, 8)]
+)
+def test_block_count_holds_the_measured_1024_row_height(rows, blocks):
+    # Four blocks (1024 rows each) was the measured optimum; taller draft
+    # matrices grow the block count rather than the per-block height.
+    assert muon._symmetric_blocks(rows) == blocks
 
 
 @pytest.mark.parametrize("adjust_lr_fn", [None, "match_rms_adamw"])

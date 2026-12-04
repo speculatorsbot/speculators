@@ -43,9 +43,11 @@ _APPLY_TILE = 64
 # costs more than the four ATen kernels it replaces, so fusing loses time.
 _MIN_FUSED_NUMEL = 4 * 1024 * 1024
 
-# Row blocks per Gram product. Four is the measured optimum on H100 for a
-# [4096, 12288] update; eight loses to the narrower trailing GEMMs.
-SYMMETRIC_BLOCKS = 4
+# Rows per Gram-product block. Four 1024-row blocks were the measured optimum on
+# H100 for a [4096, 12288] update; larger blocks lose to the narrower trailing
+# GEMMs and smaller ones to launch overhead. Hold that block height as the row
+# count grows, so a 5120-row draft uses five blocks rather than four wider ones.
+_TARGET_SYMMETRIC_ROWS = 1024
 # First row count where the split beats a dense GEMM at both square and 3:1
 # aspect ratios (H100). A Qwen3-1.7B draft is built from 2048-row matrices.
 _MIN_SYMMETRIC_ROWS = 4096
@@ -126,8 +128,15 @@ def _symmetric_gram(
     return out
 
 
+def _symmetric_blocks(rows: int) -> int:
+    return max(1, rows // _TARGET_SYMMETRIC_ROWS)
+
+
 def _use_symmetric(rows: int) -> bool:
-    return rows >= _MIN_SYMMETRIC_ROWS and rows % (SYMMETRIC_BLOCKS * _MIRROR_TILE) == 0
+    return (
+        rows >= _MIN_SYMMETRIC_ROWS
+        and rows % (_symmetric_blocks(rows) * _MIRROR_TILE) == 0
+    )
 
 
 def zeropower_via_newtonschulz(
@@ -160,11 +169,12 @@ def zeropower_via_newtonschulz(
         ortho_grad = ortho_grad.T
     ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
     rows = ortho_grad.size(0)
+    blocks = _symmetric_blocks(rows)
     gram = ortho_grad.new_empty(rows, rows)
     gram_update = torch.empty_like(gram)
     for _ in range(ns_steps):
-        _symmetric_gram(ortho_grad, gram, SYMMETRIC_BLOCKS)
-        _symmetric_gram(gram, gram_update, SYMMETRIC_BLOCKS, bias=gram, beta=b, alpha=c)
+        _symmetric_gram(ortho_grad, gram, blocks)
+        _symmetric_gram(gram, gram_update, blocks, bias=gram, beta=b, alpha=c)
         ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
 
     if grad.size(0) > grad.size(1):
