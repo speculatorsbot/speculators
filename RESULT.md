@@ -51,7 +51,7 @@ Bench result (kept): step 654.983 -> **612.144 ms** (-42.839 ms).
 Peak memory 39700 MB. Equivalence pass (candidate diff 0.214 vs band 1.0);
 touched Muon tests pass.
 
-## Round 2 - fused Muon elementwise passes (pending bench)
+## Round 2 - fused Muon elementwise passes (kept)
 
 Change: around the Newton-Schulz GEMMs, fuse the five full-tensor fp32 passes
 (momentum lerp, Nesterov lerp, bf16 cast, decoupled weight decay, update add)
@@ -68,5 +68,38 @@ Expected impact: lower `opt_ms`, no change to fwd/bwd, loss, or peak memory.
 Extended `tests/unit/train/test_muon.py` with bit-identity tests for the fused
 path across square/wide/tall/ragged shapes, with and without Nesterov, plus a
 path-selection test for the 4M-element bound.
+
+Bench result (kept): step 612.144 -> **598.304 ms** (-13.840 ms).
+
+| stage | round 1 | round 2 | delta |
+|---|---:|---:|---:|
+| fwd | 121.800 | 122.109 | +0.309 |
+| bwd | 215.183 | 213.728 | -1.455 |
+| clip | 6.938 | 6.958 | +0.020 |
+| opt | 263.653 | 250.488 | **-13.165** |
+| fetch | 0.961 | 0.960 | -0.001 |
+| h2d | 0.552 | 0.545 | -0.007 |
+| queue | 0.263 | 0.265 | +0.002 |
+| **step** | **612.144** | **598.304** | **-13.840** |
+
+Peak memory 39700 MB. Equivalence pass (candidate diff 0.321 vs band 1.0);
+touched Muon tests pass.
+
+## Round 3 - keep the measured 1024-row Newton-Schulz block height (pending bench)
+
+Change: round 1 fixed the Gram products at four row blocks, which was the
+measured H100 optimum for a 4096-row update (1024 rows per block). The 32B
+draft's Muon matrices are 5120 rows after the tall-matrix transpose, so four
+blocks widened each block to 1280 rows. Select the block count from the row
+count instead, holding the block height at 1024 rows: 5120 rows now uses five
+blocks. This keeps the GEMM shapes near the measured optimum and drops the
+triangular Gram work from `5/8` to `3/5` of dense while leaving the update
+rule, momentum, and loss unchanged. The split still falls back to upstream for
+rows below 4096 or rows that do not divide into tile-aligned blocks.
+
+Expected impact: lower `opt_ms`, no change to fwd/bwd, loss, or peak memory.
+
+Extended `tests/unit/train/test_muon.py` with the block-count mapping and a
+5120-row case on the split-vs-reference equivalence test.
 
 Bench result: pending.
