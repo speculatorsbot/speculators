@@ -1,0 +1,13 @@
+ARG BASE
+FROM ${BASE}
+
+# Frozen benchmark harness and pinned vLLM launcher live under /bench (outside /work),
+# so buildit layer overlays targeting path=/work cannot alter measurement code.
+COPY repo /work
+COPY bench_runner.py /bench/bench_runner.py
+COPY bench-scripts/scripts /bench/scripts
+
+RUN uv pip install --python /opt/vllm/bin/python --no-cache -q scipy pytest \
+ && uv pip install --python /opt/vllm/bin/python --no-cache -q -e /work \
+ && uv pip install --python /opt/vllm/bin/python --no-cache -q -e /work/hs_connectors \
+ && chmod -R a+rX /work /bench
