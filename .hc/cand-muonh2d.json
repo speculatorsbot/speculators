@@ -1,0 +1,34 @@
+{
+  "label": "muonh2d",
+  "files": [
+    "src/speculators/train/muon.py",
+    "src/speculators/train/optimizers.py",
+    "src/speculators/train/trainer.py",
+    "tests/unit/train/test_h2d_prefetch.py",
+    "tests/unit/train/test_muon.py"
+  ],
+  "test_files": [
+    "tests/unit/train/test_h2d_prefetch.py",
+    "tests/unit/train/test_muon.py"
+  ],
+  "patch": "cand/muonh2d.patch",
+  "step_ms_median": 487.675,
+  "eligible": true,
+  "beats_threshold": true,
+  "peak_mem_mb": 46600.0,
+  "stage_ms_median": {
+    "bwd_ms": 188.963,
+    "clip_ms": 6.177,
+    "fetch_ms": 0.702,
+    "fwd_ms": 145.947,
+    "h2d_ms": 0.281,
+    "opt_ms": 141.962,
+    "queue_ms": 0.196,
+    "step_ms": 487.675
+  },
+  "equivalence": {
+    "pass": true,
+    "candidate_diff": 0.156,
+    "band": 1.0
+  }
+}

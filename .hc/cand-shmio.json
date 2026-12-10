@@ -1,0 +1,30 @@
+{
+  "label": "shmio",
+  "files": [
+    "hs_connectors/src/hs_connectors/transfer.py",
+    "tests/unit/hs_connectors/test_spool_storage.py"
+  ],
+  "test_files": [
+    "tests/unit/hs_connectors/test_spool_storage.py"
+  ],
+  "patch": "cand/shmio.patch",
+  "step_ms_median": 1490.0,
+  "eligible": true,
+  "beats_threshold": false,
+  "peak_mem_mb": 46600.0,
+  "stage_ms_median": {
+    "bwd_ms": 186.063,
+    "clip_ms": 6.319,
+    "fetch_ms": 978.652,
+    "fwd_ms": 143.489,
+    "h2d_ms": 59.187,
+    "opt_ms": 171.15,
+    "queue_ms": 919.244,
+    "step_ms": 1490.0
+  },
+  "equivalence": {
+    "pass": true,
+    "candidate_diff": 0.15,
+    "band": 1.0
+  }
+}

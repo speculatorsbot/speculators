@@ -1,0 +1,138 @@
+diff --git a/src/speculators/train/hidden_states_source.py b/src/speculators/train/hidden_states_source.py
+index 74911f8b..15e3b7d3 100644
+--- a/src/speculators/train/hidden_states_source.py
++++ b/src/speculators/train/hidden_states_source.py
+@@ -28,6 +28,12 @@ HiddenStateSample = dict[str, torch.Tensor]
+ HiddenStateResult = HiddenStateSample | SampleUnavailable
+ OfflineMissingPolicy = Literal["skip", "warn", "raise"]
+ 
++# vLLM keeps a sequence's hidden states (and its attention cache) resident while
++# it runs. Firing every record of a packed batch at once multiplies that working
++# set by the batch size and can push the scheduler into preemption. A modest
++# per-worker window keeps several requests in flight without thrashing.
++_GENERATION_CONCURRENCY = 4
++
+ 
+ class HiddenStatesSource(Protocol):
+     """Source of hidden states for one training record."""
+@@ -213,30 +219,35 @@ class VllmHiddenStatesSource:
+         self,
+         records: Sequence[DatasetRecord],
+     ) -> list[HiddenStateResult]:
+-        """Run one independent worker for each record in the batch."""
++        """Generate the batch with a bounded number of requests in flight."""
+         if self.client is None or self._transfer_executor is None:
+             raise RuntimeError("Hidden-state source was not set up")
+-        tasks = [
+-            asyncio.create_task(
+-                self._worker(
+-                    self.client,
+-                    record,
+-                    self._transfer_executor,
+-                )
+-            )
+-            for record in records
+-        ]
+-        try:
+-            results = await asyncio.gather(*tasks, return_exceptions=True)
+-        except asyncio.CancelledError:
+-            for task in tasks:
+-                task.cancel()
+-            await asyncio.gather(*tasks, return_exceptions=True)
+-            raise
+ 
+-        for result in results:
+-            if isinstance(result, BaseException):
+-                raise result
++        results: list[HiddenStateResult] = []
++        for start in range(0, len(records), _GENERATION_CONCURRENCY):
++            chunk = records[start : start + _GENERATION_CONCURRENCY]
++            tasks = [
++                asyncio.create_task(
++                    self._worker(
++                        self.client,
++                        record,
++                        self._transfer_executor,
++                    )
++                )
++                for record in chunk
++            ]
++            try:
++                chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
++            except asyncio.CancelledError:
++                for task in tasks:
++                    task.cancel()
++                await asyncio.gather(*tasks, return_exceptions=True)
++                raise
++
++            for result in chunk_results:
++                if isinstance(result, BaseException):
++                    raise result
++            results.extend(chunk_results)
+         return cast("list[HiddenStateResult]", results)
+ 
+     async def _worker(
+diff --git a/tests/unit/train/test_generation_concurrency.py b/tests/unit/train/test_generation_concurrency.py
+new file mode 100644
+index 00000000..7a77ef13
+--- /dev/null
++++ b/tests/unit/train/test_generation_concurrency.py
+@@ -0,0 +1,58 @@
++"""A worker keeps only a bounded number of hidden-state requests in flight."""
++
++import asyncio
++
++import torch
++
++from speculators.train.data_types import DatasetRecord
++from speculators.train.hidden_states_source import (
++    _GENERATION_CONCURRENCY,
++    VllmHiddenStatesSource,
++)
++
++
++class _NoopTransfer:
++    def setup(self) -> None:
++        pass
++
++    def get_generated(self, _params):
++        return None
++
++    def delete(self, _handle: str) -> None:
++        pass
++
++
++def _record(index: int) -> DatasetRecord:
++    return DatasetRecord(
++        input_ids=torch.tensor([1, 2, 3]),
++        loss_mask=torch.ones(3, dtype=torch.bool),
++        seq_len=3,
++        storage_index=index,
++    )
++
++
++def test_generation_window_is_bounded():
++    source = VllmHiddenStatesSource(
++        transfer=_NoopTransfer(),  # type: ignore[arg-type]
++        model="model",
++        generation_validation_retries=0,
++    )
++    active = 0
++    peak = 0
++
++    async def fake_worker(_client, _record, _executor):
++        nonlocal active, peak
++        active += 1
++        peak = max(peak, active)
++        await asyncio.sleep(0.01)
++        active -= 1
++        return {"ok": True}
++
++    source._worker = fake_worker  # type: ignore[method-assign]
++    try:
++        results = source.get_batch([_record(index) for index in range(10)])
++    finally:
++        source.close()
++
++    assert len(results) == 10
++    assert peak == _GENERATION_CONCURRENCY

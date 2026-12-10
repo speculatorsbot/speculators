@@ -1,0 +1,80 @@
+diff --git a/hs_connectors/src/hs_connectors/transfer.py b/hs_connectors/src/hs_connectors/transfer.py
+index cadc4634..1166398e 100644
+--- a/hs_connectors/src/hs_connectors/transfer.py
++++ b/hs_connectors/src/hs_connectors/transfer.py
+@@ -24,6 +24,29 @@ if TYPE_CHECKING:
+ 
+ DEFAULT_LOCK_TIMEOUT = 120.0
+ 
++# Hidden states are large, short-lived, and written and read inside one pod. If
++# the producer is asked to spool them under /tmp (disk-backed in most container
++# runtimes), use an equivalent tmpfs directory under /dev/shm instead. The
++# absolute file path travels back to the reader in ``kv_transfer_params``, so
++# only the producer has to agree on the location.
++_TMP_ROOT = "/tmp"
++_TMPFS_ROOT = "/dev/shm"
++_TMPFS_SUBDIR = "speculators-hidden-states"
++
++
++def _spool_storage_path(path: str | Path) -> str:
++    """Return the shared-storage directory used for generated hidden states."""
++    original = Path(path)
++    try:
++        relative = original.relative_to(_TMP_ROOT)
++    except ValueError:
++        return str(original)
++
++    tmpfs = Path(_TMPFS_ROOT)
++    if not tmpfs.is_dir() or not os.access(tmpfs, os.W_OK):
++        return str(original)
++    return str(tmpfs / _TMPFS_SUBDIR / relative)
++
+ 
+ def wait_for_lock(
+     lock_path: str,
+@@ -206,7 +229,7 @@ class FileBackend(HiddenStatesBackend):
+             "kv_connector": "ExampleHiddenStatesConnector",
+             "kv_role": "kv_producer",
+             "kv_connector_extra_config": {
+-                "shared_storage_path": args.hidden_states_path,
++                "shared_storage_path": _spool_storage_path(args.hidden_states_path),
+             },
+         }
+ 
+diff --git a/tests/unit/hs_connectors/test_spool_storage.py b/tests/unit/hs_connectors/test_spool_storage.py
+new file mode 100644
+index 00000000..4d17725d
+--- /dev/null
++++ b/tests/unit/hs_connectors/test_spool_storage.py
+@@ -0,0 +1,31 @@
++"""Generated hidden states spool through tmpfs when asked for /tmp."""
++
++from argparse import Namespace
++
++from hs_connectors import transfer
++
++
++def test_tmp_path_maps_under_tmpfs(tmp_path, monkeypatch):
++    monkeypatch.setattr(transfer, "_TMPFS_ROOT", str(tmp_path))
++
++    spooled = transfer._spool_storage_path("/tmp/hs")
++
++    assert spooled == str(tmp_path / transfer._TMPFS_SUBDIR / "hs")
++
++
++def test_non_tmp_path_is_preserved(tmp_path, monkeypatch):
++    monkeypatch.setattr(transfer, "_TMPFS_ROOT", str(tmp_path))
++
++    assert transfer._spool_storage_path("/var/hs") == "/var/hs"
++
++
++def test_file_backend_spools_to_tmpfs(tmp_path, monkeypatch):
++    monkeypatch.setattr(transfer, "_TMPFS_ROOT", str(tmp_path))
++
++    config = transfer.FileBackend.build_kv_transfer_config(
++        Namespace(hidden_states_path="/tmp/hs")
++    )
++
++    assert config["kv_connector_extra_config"]["shared_storage_path"] == str(
++        tmp_path / transfer._TMPFS_SUBDIR / "hs"
++    )

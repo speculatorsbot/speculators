@@ -1,0 +1,31 @@
+{
+  "label": "muon",
+  "files": [
+    "src/speculators/train/muon.py",
+    "src/speculators/train/optimizers.py",
+    "tests/unit/train/test_muon.py"
+  ],
+  "test_files": [
+    "tests/unit/train/test_muon.py"
+  ],
+  "patch": "cand/muon.patch",
+  "step_ms_median": 1480.0,
+  "eligible": true,
+  "beats_threshold": false,
+  "peak_mem_mb": 46600.0,
+  "stage_ms_median": {
+    "bwd_ms": 186.634,
+    "clip_ms": 5.968,
+    "fetch_ms": 986.774,
+    "fwd_ms": 144.117,
+    "h2d_ms": 58.471,
+    "opt_ms": 140.133,
+    "queue_ms": 925.082,
+    "step_ms": 1480.0
+  },
+  "equivalence": {
+    "pass": true,
+    "candidate_diff": 0.154,
+    "band": 1.0
+  }
+}

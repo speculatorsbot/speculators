@@ -1,0 +1,11 @@
+{
+  "label": "workers16",
+  "files": [
+    "src/speculators/train/dataloader.py",
+    "tests/unit/train/test_worker_scaling.py"
+  ],
+  "test_files": [
+    "tests/unit/train/test_worker_scaling.py"
+  ],
+  "patch": "cand/workers16.patch"
+}

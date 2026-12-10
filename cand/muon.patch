@@ -1,0 +1,707 @@
+diff --git a/src/speculators/train/muon.py b/src/speculators/train/muon.py
+new file mode 100644
+index 00000000..73ef422a
+--- /dev/null
++++ b/src/speculators/train/muon.py
+@@ -0,0 +1,365 @@
++"""``torch.optim.Muon`` whose Newton-Schulz Gram products skip the mirrored half.
++
++``A = X @ X.T`` and ``B = b * A + c * A @ A`` are symmetric, so only the upper
++block-triangle is computed and mirrored, and the momentum blend and the weight
++update each run as one Triton kernel rather than several full-tensor passes. Both
++stay bitwise equal to ``torch.optim.Muon``. Matrices too small or unaligned for
++the split, DTensors, and CUDA builds without Triton take ``torch.optim._muon``'s
++reference path.
++"""
++
++# ruff: noqa: N803
++
++import torch
++from torch import Tensor
++from torch.distributed.tensor import DTensor
++from torch.optim._muon import (
++    _adjust_lr,
++    _to_scalar,
++    _zeropower_via_newtonschulz,
++)
++
++__all__ = ["Muon", "zeropower_via_newtonschulz"]
++
++# Triton is optional (``losses/utils.py`` guards the fused losses the same way),
++# but ``optimizers.py`` imports ``Muon`` at module scope for every optimizer
++# choice -- importing Triton here would make an AdamW-only run fail at import on
++# a build without it. CUDA without Triton takes the reference path; see
++# ``_mirror_lower_blocks``. The fused elementwise path needs Triton too; see
++# ``_fusable``.
++try:
++    import triton
++    import triton.language as tl
++
++    HAS_TRITON = True
++except ImportError:  # pragma: no cover -- only on a build without Triton
++    HAS_TRITON = False
++
++# Elements per program of the fused momentum kernel, and the tile of the fused
++# apply kernel (2D so a transposed update still reads in coalesced runs).
++_MOMENTUM_BLOCK = 4096
++_APPLY_TILE = 64
++# Below this many elements a step is launch-bound: Triton's host-side launcher
++# costs more than the four ATen kernels it replaces, so fusing loses time.
++_MIN_FUSED_NUMEL = 4 * 1024 * 1024
++
++# Row blocks per Gram product. Four is the measured optimum on H100 for a
++# [4096, 12288] update; eight loses to the narrower trailing GEMMs.
++SYMMETRIC_BLOCKS = 4
++# First row count where the split beats a dense GEMM at both square and 3:1
++# aspect ratios (H100). A Qwen3-1.7B draft is built from 2048-row matrices.
++_MIN_SYMMETRIC_ROWS = 4096
++_MIRROR_TILE = 64
++
++# Input validation mirroring ``torch.optim._muon._zeropower_via_newtonschulz``.
++_MATRIX_NDIM = 2
++_MAX_NS_STEPS = 100
++_NS_COEFFICIENT_COUNT = 3
++
++
++if HAS_TRITON:
++
++    @triton.jit
++    def _mirror_lower_blocks_kernel(A, stride, block_rows, TILE: tl.constexpr):
++        """Mirror the upper off-diagonal blocks into the lower half."""
++        ti = tl.program_id(0)
++        tj = tl.program_id(1)
++        # Diagonal blocks were computed whole; leave them.
++        if (ti * TILE) // block_rows <= (tj * TILE) // block_rows:
++            return
++        rows = ti * TILE + tl.arange(0, TILE)
++        cols = tj * TILE + tl.arange(0, TILE)
++        upper = tl.load(A + cols[None, :] * stride + rows[:, None])
++        tl.store(A + rows[:, None] * stride + cols[None, :], upper)
++
++
++def _mirror_lower_blocks(out: Tensor, block_rows: int) -> None:
++    """Copy the upper off-diagonal blocks into the lower half, in place.
++
++    The kernel does this in one launch at 1.8 TB/s on H100 at 4096 rows and
++    2.4-2.6 from 8192 on, against a flat ~0.5 TB/s for the block-copy loop
++    below -- 3x at 2048 rows rising to 5x from 8192 on. The loop is the CPU
++    path. It is also correct on CUDA, but the crossover in
++    :func:`_use_symmetric` was measured against the kernel and does not survive
++    the swap (4096 square: 2.94 ms dense, 2.64 ms split, 3.21 ms split with the
++    loop), so a Triton-less CUDA build takes the reference path, not this one.
++    """
++    size = out.size(0)
++    if out.is_cuda:
++        grid = (size // _MIRROR_TILE, size // _MIRROR_TILE)
++        _mirror_lower_blocks_kernel[grid](
++            out, out.stride(0), block_rows, TILE=_MIRROR_TILE
++        )
++        return
++    for start in range(block_rows, size, block_rows):
++        out[start : start + block_rows, :start].copy_(
++            out[:start, start : start + block_rows].T
++        )
++
++
++def _symmetric_gram(
++    x: Tensor,
++    out: Tensor,
++    blocks: int,
++    *,
++    bias: Tensor | None = None,
++    beta: float = 0.0,
++    alpha: float = 1.0,
++) -> Tensor:
++    """``out = beta * bias + alpha * x @ x.T`` for a symmetric ``bias``."""
++    block_rows = x.size(0) // blocks
++    for i in range(blocks):
++        start, end = i * block_rows, (i + 1) * block_rows
++        upper = out[start:end, start:]
++        if bias is None:
++            torch.mm(x[start:end], x[start:].T, out=upper)
++        else:
++            torch.addmm(
++                bias[start:end, start:],
++                x[start:end],
++                x[start:].T,
++                beta=beta,
++                alpha=alpha,
++                out=upper,
++            )
++    _mirror_lower_blocks(out, block_rows)
++    return out
++
++
++def _use_symmetric(rows: int) -> bool:
++    return rows >= _MIN_SYMMETRIC_ROWS and rows % (SYMMETRIC_BLOCKS * _MIRROR_TILE) == 0
++
++
++def zeropower_via_newtonschulz(
++    grad: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int, eps: float
++) -> Tensor:
++    """``torch.optim._muon._zeropower_via_newtonschulz`` with symmetric Gram GEMMs.
++
++    Falls back to the reference implementation for DTensors, for matrices whose
++    short side is too small (or not tile-aligned) for the split to pay, and on
++    CUDA without Triton, where the mirror the crossover was measured against is
++    unavailable.
++    """
++    if (
++        isinstance(grad, DTensor)
++        or (grad.is_cuda and not HAS_TRITON)
++        or not _use_symmetric(min(grad.shape))
++    ):
++        return _zeropower_via_newtonschulz(grad, ns_coefficients, ns_steps, eps)
++    if ns_steps >= _MAX_NS_STEPS:
++        raise ValueError(
++            "Number of steps must be less than 100 for computational efficiency"
++        )
++    if len(grad.shape) != _MATRIX_NDIM:
++        raise ValueError("Input tensor gradient must be a 2D matrix")
++    if len(ns_coefficients) != _NS_COEFFICIENT_COUNT:
++        raise ValueError("Coefficients must be a tuple of exactly 3 values")
++    a, b, c = ns_coefficients
++    ortho_grad = grad.bfloat16()
++    if grad.size(0) > grad.size(1):
++        ortho_grad = ortho_grad.T
++    ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
++    rows = ortho_grad.size(0)
++    gram = ortho_grad.new_empty(rows, rows)
++    gram_update = torch.empty_like(gram)
++    for _ in range(ns_steps):
++        _symmetric_gram(ortho_grad, gram, SYMMETRIC_BLOCKS)
++        _symmetric_gram(gram, gram_update, SYMMETRIC_BLOCKS, bias=gram, beta=b, alpha=c)
++        ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
++
++    if grad.size(0) > grad.size(1):
++        ortho_grad = ortho_grad.T
++    return ortho_grad
++
++
++if HAS_TRITON:
++
++    @triton.jit
++    def _nesterov_momentum_kernel(
++        GRAD,
++        BUF,
++        UPDATE,
++        numel,
++        weight,
++        momentum,
++        BLOCK: tl.constexpr,
++        NESTEROV: tl.constexpr,
++    ):
++        """``buf.lerp_(grad, weight)``; ``update = grad.lerp(buf, momentum)`` in bf16.
++
++        Follows torch's lerp kernel so the result is bitwise equal:
++        ``weight < 0.5`` from the start, ``momentum >= 0.5`` back from the end
++        with ``1 - momentum`` in fp32.
++        """
++        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
++        mask = offs < numel
++        grad = tl.load(GRAD + offs, mask=mask)
++        buf = tl.load(BUF + offs, mask=mask)
++        buf = buf + weight * (grad - buf)
++        tl.store(BUF + offs, buf, mask=mask)
++        update = buf - (buf - grad) * (1.0 - momentum) if NESTEROV else buf
++        tl.store(UPDATE + offs, update.to(tl.bfloat16), mask=mask)
++
++    @triton.jit
++    def _apply_update_kernel(
++        PARAM,
++        UPDATE,
++        rows,
++        cols,
++        update_row_stride,
++        update_col_stride,
++        decay,
++        step_size,
++        TILE: tl.constexpr,
++    ):
++        """``param.mul_(decay).add_(update, alpha=step_size)`` for a strided update."""
++        r = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
++        c = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
++        mask = (r[:, None] < rows) & (c[None, :] < cols)
++        param_ptrs = PARAM + r[:, None] * cols + c[None, :]
++        param = tl.load(param_ptrs, mask=mask)
++        update = tl.load(
++            UPDATE + r[:, None] * update_row_stride + c[None, :] * update_col_stride,
++            mask=mask,
++        )
++        # Round the decay before the FMA, as torch's mul_ then add_ do.
++        decayed = param * decay
++        tl.store(
++            param_ptrs, tl.fma(update.to(tl.float32), step_size, decayed), mask=mask
++        )
++
++
++def _fusable(param: Tensor, grad: Tensor, buf: Tensor) -> bool:
++    return (
++        HAS_TRITON
++        and param.is_cuda
++        and param.numel() >= _MIN_FUSED_NUMEL
++        and not isinstance(param, DTensor)
++        and param.dtype == grad.dtype == buf.dtype == torch.float32
++        and param.is_contiguous()
++        and grad.is_contiguous()
++        and buf.is_contiguous()
++    )
++
++
++def _momentum_update(
++    grad: Tensor, buf: Tensor, momentum: float, nesterov: bool
++) -> Tensor:
++    """Momentum step returning the bf16 Newton-Schulz input in one pass."""
++    update = torch.empty_like(grad, dtype=torch.bfloat16)
++    numel = grad.numel()
++    grid = (triton.cdiv(numel, _MOMENTUM_BLOCK),)
++    _nesterov_momentum_kernel[grid](
++        grad,
++        buf,
++        update,
++        numel,
++        1 - momentum,
++        momentum,
++        BLOCK=_MOMENTUM_BLOCK,
++        NESTEROV=nesterov,
++    )
++    return update
++
++
++def _apply_update(
++    param: Tensor, update: Tensor, decay: float, step_size: float
++) -> None:
++    rows, cols = param.shape
++    grid = (triton.cdiv(rows, _APPLY_TILE), triton.cdiv(cols, _APPLY_TILE))
++    _apply_update_kernel[grid](
++        param,
++        update,
++        rows,
++        cols,
++        update.stride(0),
++        update.stride(1),
++        decay,
++        step_size,
++        TILE=_APPLY_TILE,
++    )
++
++
++def _muon_update(
++    params: list[Tensor],
++    grads: list[Tensor],
++    muon_momentum_bufs: list[Tensor],
++    *,
++    lr: float,
++    weight_decay: float,
++    momentum: float,
++    nesterov: bool,
++    ns_coefficients: tuple[float, float, float],
++    ns_steps: int,
++    eps: float,
++    adjust_lr_fn: str | None,
++    has_complex: bool,
++) -> None:
++    """Upstream's ``_single_tensor_muon`` over :func:`zeropower_via_newtonschulz`.
++
++    The elementwise halves are fused where the tensors allow it.
++    """
++    lr = _to_scalar(lr)
++    if has_complex:
++        raise ValueError("Complex parameters are not supported")
++
++    for i, param in enumerate(params):
++        grad = grads[i]
++        if grad.ndim != _MATRIX_NDIM:
++            raise ValueError("Param gradient must be a 2D matrix")
++
++        buf = muon_momentum_bufs[i]
++        fused = _fusable(param, grad, buf)
++        if fused:
++            update = _momentum_update(grad, buf, momentum, nesterov)
++        else:
++            buf.lerp_(grad, 1 - momentum)
++            update = grad.lerp(buf, momentum) if nesterov else buf
++
++        update = zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
++
++        adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
++
++        if fused:
++            _apply_update(param, update, 1 - lr * weight_decay, -adjusted_lr)
++        else:
++            param.mul_(1 - lr * weight_decay)
++            param.add_(update, alpha=-adjusted_lr)
++
++
++class Muon(torch.optim.Muon):
++    """``torch.optim.Muon`` using :func:`zeropower_via_newtonschulz`.
++
++    State layout and update rule are upstream's; on CUDA the momentum blend and
++    the weight update each run as one Triton kernel.
++
++    """
++
++    @torch.no_grad()
++    def step(self, closure=None):
++        loss = None
++        if closure is not None:
++            with torch.enable_grad():
++                loss = closure()
++
++        for group in self.param_groups:
++            params: list[Tensor] = []
++            grads: list[Tensor] = []
++            momentum_bufs: list[Tensor] = []
++            has_complex = self._init_group(group, params, grads, momentum_bufs)
++
++            _muon_update(
++                params,
++                grads,
++                momentum_bufs,
++                lr=group["lr"],
++                weight_decay=group["weight_decay"],
++                momentum=group["momentum"],
++                nesterov=group["nesterov"],
++                ns_coefficients=group["ns_coefficients"],
++                ns_steps=group["ns_steps"],
++                eps=group["eps"],
++                adjust_lr_fn=group["adjust_lr_fn"],
++                has_complex=has_complex,
++            )
++        return loss
+diff --git a/src/speculators/train/optimizers.py b/src/speculators/train/optimizers.py
+index 302052f6..fe543c40 100644
+--- a/src/speculators/train/optimizers.py
++++ b/src/speculators/train/optimizers.py
+@@ -3,9 +3,10 @@
+ Provides a single entry point, :func:`build_optimizers`, that returns the list of
+ optimizers the trainer should drive. The default ("adamw") returns a single AdamW
+ optimizer over all parameters, preserving the historical behavior. The "muon" option
+-returns two optimizers: ``torch.optim.Muon`` over the 2D weight matrices (which is all
+-Muon supports) and ``torch.optim.AdamW`` over everything else (norms, biases, and the
+-embedding / LM-head matrices, following standard Muon practice).
++returns two optimizers: :class:`~speculators.train.muon.Muon` over the 2D weight
++matrices (which is all Muon supports) and ``torch.optim.AdamW`` over everything else
++(norms, biases, and the embedding / LM-head matrices, following standard Muon
++practice). That class computes each symmetric Gram product as a block-triangle.
+ 
+ Muon works transparently for both single-GPU and multi-GPU (FSDP2) training: when the
+ model is sharded with ``fully_shard`` the parameters become ``DTensor``s and Muon's
+@@ -22,6 +23,8 @@ import torch
+ from torch import Tensor
+ from torch.nn import Module
+ 
++from speculators.train.muon import Muon
++
+ logger = logging.getLogger("speculators")
+ 
+ # Names of parameters that are 2D but should still be optimized with AdamW rather than
+@@ -101,7 +104,7 @@ def build_optimizers(model: Module, config) -> list[torch.optim.Optimizer]:
+         optimizers: list[torch.optim.Optimizer] = []
+         if muon_params:
+             optimizers.append(
+-                torch.optim.Muon(
++                Muon(
+                     muon_params,
+                     lr=config.muon_lr,
+                     momentum=config.muon_momentum,
+diff --git a/tests/unit/train/test_muon.py b/tests/unit/train/test_muon.py
+new file mode 100644
+index 00000000..98f5b31f
+--- /dev/null
++++ b/tests/unit/train/test_muon.py
+@@ -0,0 +1,294 @@
++import builtins
++import importlib.util
++from typing import Any
++
++import pytest
++import torch
++from torch.optim._muon import _zeropower_via_newtonschulz
++
++from speculators.train import muon
++from speculators.train.muon import Muon, zeropower_via_newtonschulz
++
++COEFFICIENTS = (3.4445, -4.7750, 2.0315)
++# Tolerance for "the split computes the same thing as a dense GEMM": the two
++# differ only in which cuBLAS kernel runs, so this is bf16 GEMM noise.
++SPLIT_ATOL = 2e-3
++SPLIT_RTOL = 2e-2
++
++requires_cuda = pytest.mark.skipif(
++    not torch.cuda.is_available(), reason="symmetric Gram GEMMs + Triton need CUDA"
++)
++
++
++def _grad(rows: int, cols: int, device: str) -> torch.Tensor:
++    gen = torch.Generator(device=device).manual_seed(0)
++    # Low-rank-dominated, like a real gradient.
++    noise = torch.randn(rows, cols, generator=gen, device=device) * 0.01
++    u = torch.randn(rows, 1, generator=gen, device=device)
++    v = torch.randn(1, cols, generator=gen, device=device)
++    return noise + 0.05 * u * v
++
++
++@pytest.fixture
++def fallbacks(monkeypatch) -> list[tuple[int, ...]]:
++    """Shapes that fell back to upstream, in call order.
++
++    ``zeropower_via_newtonschulz`` silently defers to
++    ``_zeropower_via_newtonschulz`` for DTensors, for shapes the split does not
++    pay on, and without Triton, so a test of the symmetric path only tests it
++    if nothing fell back -- and a threshold change could flip that without
++    failing anything. Asserting on the calls is the direct check;
++    ``_use_symmetric`` is only a proxy for it.
++    """
++    calls: list[tuple[int, ...]] = []
++    reference = muon._zeropower_via_newtonschulz
++
++    def counting(grad, *args, **kwargs):
++        calls.append(tuple(grad.shape))
++        return reference(grad, *args, **kwargs)
++
++    monkeypatch.setattr(muon, "_zeropower_via_newtonschulz", counting)
++    return calls
++
++
++@pytest.fixture
++def fused(monkeypatch) -> list[tuple[int, ...]]:
++    """Shapes that took the fused elementwise path, in call order.
++
++    The fused and eager paths are bitwise equal, so an equivalence test passes
++    either way; ``_fusable`` turning itself off would go unnoticed.
++    """
++    calls: list[tuple[int, ...]] = []
++    reference = muon._momentum_update
++
++    def counting(grad, *args, **kwargs):
++        calls.append(tuple(grad.shape))
++        return reference(grad, *args, **kwargs)
++
++    monkeypatch.setattr(muon, "_momentum_update", counting)
++    return calls
++
++
++@requires_cuda
++@pytest.mark.parametrize("shape", [(4096, 8192), (8192, 4096), (4096, 4096)])
++def test_split_matches_the_reference_on_cuda(shape, fallbacks):
++    rows, cols = shape
++    grad = _grad(rows, cols, device="cuda")
++
++    ours = zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++    ref = _zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++
++    assert not fallbacks, f"{shape} took the reference path, so this compares nothing"
++    assert ours.shape == ref.shape
++    torch.testing.assert_close(ours, ref, atol=SPLIT_ATOL, rtol=SPLIT_RTOL)
++
++
++@pytest.mark.parametrize("shape", [(256, 512), (512, 256)])
++def test_split_matches_the_reference_on_cpu(shape, monkeypatch, fallbacks):
++    # CPU mirrors with the block-copy loop rather than the Triton kernel. 256 is
++    # the smallest tile-aligned size; the real threshold is a CUDA crossover.
++    monkeypatch.setattr(muon, "_MIN_SYMMETRIC_ROWS", 256)
++    rows, cols = shape
++    grad = _grad(rows, cols, device="cpu")
++
++    ours = zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++    ref = _zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++
++    assert not fallbacks, f"{shape} took the reference path, so this compares nothing"
++    assert ours.shape == ref.shape
++    torch.testing.assert_close(ours, ref, atol=SPLIT_ATOL, rtol=SPLIT_RTOL)
++
++
++@requires_cuda
++@pytest.mark.parametrize("shape", [(4096, 8192), (8192, 4096)])
++def test_cuda_matches_the_reference_without_triton(shape, monkeypatch, fallbacks):
++    """No Triton means no mirror kernel, so CUDA falls back and is bit-exact.
++
++    The block-copy loop would also be correct here, but the crossover was
++    measured against the kernel and the loop does not clear it at every size
++    past it -- so the fallback is the gate, not the loop.
++    """
++    monkeypatch.setattr(muon, "HAS_TRITON", False)
++    rows, cols = shape
++    grad = _grad(rows, cols, device="cuda")
++
++    ours = zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++    ref = _zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++
++    assert fallbacks == [(rows, cols)]
++    assert ours.shape == ref.shape
++    torch.testing.assert_close(ours, ref, atol=0, rtol=0)
++
++
++def test_module_imports_without_triton(monkeypatch):
++    """Triton must stay an optional dependency of this module.
++
++    ``optimizers.py`` imports ``Muon`` at module scope whichever optimizer is
++    configured, so a top-level ``import triton`` here would make an AdamW-only
++    run fail at import on a build without it.
++    """
++    real_import = builtins.__import__
++
++    def blocked(name, *args, **kwargs):
++        if name == "triton" or name.startswith("triton."):
++            raise ImportError(name)
++        return real_import(name, *args, **kwargs)
++
++    monkeypatch.setattr(builtins, "__import__", blocked)
++    spec = importlib.util.spec_from_file_location("muon_without_triton", muon.__file__)
++    assert spec is not None
++    assert spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++
++    assert not module.HAS_TRITON
++    assert not hasattr(module, "_mirror_lower_blocks_kernel")
++    assert not hasattr(module, "_nesterov_momentum_kernel")
++    assert not hasattr(module, "_apply_update_kernel")
++
++
++@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
++def test_symmetric_gram_is_symmetric_and_exact(device):
++    x = torch.randn(512, 768, device=device, dtype=torch.bfloat16)
++    out = torch.empty(512, 512, device=device, dtype=torch.bfloat16)
++
++    muon._symmetric_gram(x, out, 4)
++
++    torch.testing.assert_close(out, out.T, atol=0, rtol=0)
++    torch.testing.assert_close(out.float(), (x @ x.T).float(), atol=0.5, rtol=1e-2)
++
++
++def test_small_matrices_match_the_reference(fallbacks):
++    """Below the crossover the fallback fires, and is upstream bit for bit."""
++    grad = _grad(64, 128, device="cpu")
++
++    ours = zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++    ref = _zeropower_via_newtonschulz(grad, COEFFICIENTS, 5, 1e-7)
++
++    assert fallbacks == [(64, 128)]
++    assert ours.shape == ref.shape
++    torch.testing.assert_close(ours, ref, atol=0, rtol=0)
++
++
++@pytest.mark.parametrize("rows", [1024, 2048, 2560, 3072])
++def test_row_counts_the_split_loses_on_stay_on_the_reference(rows):
++    # The split loses below 4096 rows; 2048-row matrices are what a Qwen3-1.7B
++    # draft is built from.
++    assert not muon._use_symmetric(rows)
++
++
++@pytest.mark.parametrize("rows", [4096, 5120, 8192])
++def test_row_counts_the_split_wins_on_take_it(rows):
++    assert muon._use_symmetric(rows)
++
++
++@pytest.mark.parametrize("adjust_lr_fn", [None, "match_rms_adamw"])
++def test_step_matches_torch_muon(adjust_lr_fn, fallbacks):
++    torch.manual_seed(0)
++    weights = [torch.randn(32, 64), torch.randn(48, 16)]
++    ours = [torch.nn.Parameter(w.clone()) for w in weights]
++    ref = [torch.nn.Parameter(w.clone()) for w in weights]
++    kwargs: dict[str, Any] = {
++        "lr": 2e-2,
++        "weight_decay": 0.1,
++        "adjust_lr_fn": adjust_lr_fn,
++    }
++    opt = Muon(ours, **kwargs)
++    ref_opt = torch.optim.Muon(ref, **kwargs)
++
++    for _ in range(3):
++        grads = [torch.randn_like(w) for w in weights]
++        for p, r, g in zip(ours, ref, grads, strict=True):
++            p.grad, r.grad = g.clone(), g.clone()
++        opt.step()
++        ref_opt.step()
++
++    # These weights are far below the crossover, so every orthogonalization is
++    # upstream's: 3 steps x 2 params. This is the half of the equivalence claim
++    # that test_step_matches_torch_muon_on_the_symmetric_path does not cover.
++    assert len(fallbacks) == 6
++
++    for p, r in zip(ours, ref, strict=True):
++        torch.testing.assert_close(p, r, atol=0, rtol=0)
++        torch.testing.assert_close(
++            opt.state[p]["momentum_buffer"], ref_opt.state[r]["momentum_buffer"]
++        )
++
++
++@requires_cuda
++@pytest.mark.parametrize("nesterov", [True, False])
++@pytest.mark.parametrize("shape", [(2048, 4096), (4096, 2048), (1024, 512), (37, 100)])
++def test_fused_step_is_bit_identical_to_torch_muon_on_cuda(
++    shape, nesterov, monkeypatch, fused
++):
++    # Drop the size bound so the small and ragged shapes still reach the kernels.
++    monkeypatch.setattr(muon, "_MIN_FUSED_NUMEL", 0)
++    torch.manual_seed(0)
++    rows, cols = shape
++    weight = torch.randn(rows, cols, device="cuda") * 0.02
++    ours = torch.nn.Parameter(weight.clone())
++    ref = torch.nn.Parameter(weight.clone())
++    kwargs: dict[str, Any] = {
++        "lr": 1e-3,
++        "weight_decay": 0.1,
++        "nesterov": nesterov,
++        "adjust_lr_fn": "match_rms_adamw",
++    }
++    opt = Muon([ours], **kwargs)
++    ref_opt = torch.optim.Muon([ref], **kwargs)
++
++    for _ in range(3):
++        grad = _grad(rows, cols, device="cuda") + torch.randn_like(weight) * 1e-3
++        ours.grad, ref.grad = grad.clone(), grad.clone()
++        opt.step()
++        ref_opt.step()
++
++    assert fused == [(rows, cols)] * 3
++    torch.testing.assert_close(
++        opt.state[ours]["momentum_buffer"],
++        ref_opt.state[ref]["momentum_buffer"],
++        atol=0,
++        rtol=0,
++    )
++    torch.testing.assert_close(ours, ref, atol=0, rtol=0)
++
++
++@requires_cuda
++@pytest.mark.parametrize(
++    ("shape", "expected"), [((2048, 4096), True), ((1024, 512), False)]
++)
++def test_the_size_bound_picks_the_path(shape, expected):
++    param = torch.zeros(*shape, device="cuda")
++    assert muon._fusable(param, param, param) is expected
++
++
++@requires_cuda
++@pytest.mark.parametrize("shape", [(4096, 8192), (8192, 4096)])
++def test_step_matches_torch_muon_on_the_symmetric_path(shape, fallbacks):
++    torch.manual_seed(0)
++    rows, cols = shape
++    weight = torch.randn(rows, cols, device="cuda") * 0.02
++    ours = torch.nn.Parameter(weight.clone())
++    ref = torch.nn.Parameter(weight.clone())
++    kwargs: dict[str, Any] = {
++        "lr": 1e-3,
++        "weight_decay": 0.1,
++        "adjust_lr_fn": "match_rms_adamw",
++    }
++    opt = Muon([ours], **kwargs)
++    ref_opt = torch.optim.Muon([ref], **kwargs)
++
++    for _ in range(3):
++        grad = _grad(rows, cols, device="cuda") + torch.randn_like(weight) * 1e-3
++        ours.grad, ref.grad = grad.clone(), grad.clone()
++        opt.step()
++        ref_opt.step()
++
++    assert not fallbacks, f"{shape} took the reference path, so this compares nothing"
++    torch.testing.assert_close(
++        opt.state[ours]["momentum_buffer"],
++        ref_opt.state[ref]["momentum_buffer"],
++        atol=0,
++        rtol=0,
++    )
++    torch.testing.assert_close(ours, ref, atol=0, rtol=0)

@@ -1,0 +1,30 @@
+{
+  "label": "lowconc",
+  "files": [
+    "src/speculators/train/hidden_states_source.py",
+    "tests/unit/train/test_generation_concurrency.py"
+  ],
+  "test_files": [
+    "tests/unit/train/test_generation_concurrency.py"
+  ],
+  "patch": "cand/lowconc.patch",
+  "step_ms_median": 599.295,
+  "eligible": true,
+  "beats_threshold": true,
+  "peak_mem_mb": 46600.0,
+  "stage_ms_median": {
+    "bwd_ms": 186.28,
+    "clip_ms": 5.903,
+    "fetch_ms": 66.204,
+    "fwd_ms": 144.033,
+    "h2d_ms": 58.935,
+    "opt_ms": 172.074,
+    "queue_ms": 0.881,
+    "step_ms": 599.295
+  },
+  "equivalence": {
+    "pass": true,
+    "candidate_diff": 0.154,
+    "band": 1.0
+  }
+}

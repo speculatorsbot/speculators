@@ -1,0 +1,67 @@
+diff --git a/src/speculators/train/dataloader.py b/src/speculators/train/dataloader.py
+index 930e22e4..45885514 100644
+--- a/src/speculators/train/dataloader.py
++++ b/src/speculators/train/dataloader.py
+@@ -69,6 +69,19 @@ def identity_fn(x):
+     return x
+ 
+ 
++def _effective_num_workers(num_workers: int, *, generate: bool) -> int:
++    """Worker count used for on-demand hidden-state generation.
++
++    A generation worker spends most of its life blocked on the vLLM round trip
++    rather than on the CPU, so a single worker per CPU leaves the producer
++    under-fed. Double the requested count (bounded) while keeping the packing
++    order, and therefore the training math, unchanged.
++    """
++    if num_workers <= 0 or not generate:
++        return num_workers
++    return min(2 * num_workers, 32)
++
++
+ def _setup_dataloader(
+     dataset: SpeculatorsDataset,
+     total_seq_len: int,
+@@ -197,10 +210,13 @@ def create_train_val_loaders(
+ 
+     # FileTransfer workers load hidden states to CPU only.
+     pin_device = not isinstance(source_transfer, FileTransfer)
++    loader_workers = _effective_num_workers(
++        num_workers, generate=on_missing == "generate"
++    )
+     train_loader = _setup_dataloader(
+         train_dataset,
+         total_seq_len,
+-        num_workers=num_workers,
++        num_workers=loader_workers,
+         prefetch_factor=prefetch_factor,
+         max_batches=max_train_batches,
+         seed=seed,
+@@ -209,7 +225,7 @@ def create_train_val_loaders(
+     val_loader = _setup_dataloader(
+         val_dataset,
+         total_seq_len,
+-        num_workers=num_workers,
++        num_workers=loader_workers,
+         prefetch_factor=prefetch_factor,
+         pin_device=pin_device,
+     )
+diff --git a/tests/unit/train/test_worker_scaling.py b/tests/unit/train/test_worker_scaling.py
+new file mode 100644
+index 00000000..e92b2dab
+--- /dev/null
++++ b/tests/unit/train/test_worker_scaling.py
+@@ -0,0 +1,13 @@
++"""On-demand generation gets more loader workers than the CPU-bound path."""
++
++from speculators.train.dataloader import _effective_num_workers
++
++
++def test_generation_doubles_workers_with_a_cap():
++    assert _effective_num_workers(8, generate=True) == 16
++    assert _effective_num_workers(32, generate=True) == 32
++
++
++def test_offline_or_workerless_paths_keep_the_requested_count():
++    assert _effective_num_workers(8, generate=False) == 8
++    assert _effective_num_workers(0, generate=True) == 0

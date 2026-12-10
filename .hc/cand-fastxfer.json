@@ -1,0 +1,31 @@
+{
+  "label": "fastxfer",
+  "files": [
+    "src/speculators/train/config/schema.py",
+    "src/speculators/train/hidden_states_source.py",
+    "tests/unit/train/test_transfer_workers.py"
+  ],
+  "test_files": [
+    "tests/unit/train/test_transfer_workers.py"
+  ],
+  "patch": "cand/fastxfer.patch",
+  "step_ms_median": 1550.0,
+  "eligible": true,
+  "beats_threshold": false,
+  "peak_mem_mb": 46600.0,
+  "stage_ms_median": {
+    "bwd_ms": 186.692,
+    "clip_ms": 6.083,
+    "fetch_ms": 1040.0,
+    "fwd_ms": 144.064,
+    "h2d_ms": 59.144,
+    "opt_ms": 172.642,
+    "queue_ms": 980.371,
+    "step_ms": 1550.0
+  },
+  "equivalence": {
+    "pass": true,
+    "candidate_diff": 0.154,
+    "band": 1.0
+  }
+}
